@@ -1,0 +1,6 @@
+{
+  "name": "四川省 — 本格二角取りパズル",
+  "description": "時間調整・難易度設定・回数＆待機時間付きヘルプ・手順振り返りと正解リプレイに対応した本格的な四川省（二角取り）パズルゲーム。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
