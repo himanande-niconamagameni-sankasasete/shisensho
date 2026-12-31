@@ -6,13 +6,44 @@ export interface CropRect {
   h: number;
 }
 
+export type MediaSource =
+  | {
+      kind: 'file';
+      key: string;
+      file: File;
+      mediaType: 'image' | 'video';
+      name: string;
+      /** Recorded relative path (if provided by browser) or user-editable memo path */
+      path: string;
+      size: number;
+      lastModified: number;
+    }
+  | {
+      kind: 'url';
+      key: string;
+      url: string;
+      mediaType: 'image' | 'video';
+      name: string;
+      /** Same as url */
+      path: string;
+    };
+
 export interface CustomTileItem {
   id: number;
   name: string;
+  /** Ephemeral rendered tile preview (in-memory only; never exported in recipe JSON) */
   dataUrl: string;
   sourceType: 'image' | 'video';
-  /** Matches getFileKey(file) so manual crop / timestamp editors find the original source File */
+  /** Matches MediaSource.key so manual crop / timestamp editors find the original source */
   sourceKey: string;
+  /** Source kind metadata for copyright-safe recipe recording */
+  sourceKind?: 'file' | 'url';
+  /** Recorded path or URL (no image data) */
+  sourcePath?: string;
+  sourceUrl?: string;
+  sourceFileName?: string;
+  sourceFileSize?: number;
+  sourceFileLastModified?: number;
   /** Normalized crop region inside the source image or video frame */
   cropRect: CropRect;
   /** Exact source dimensions */
@@ -38,6 +69,81 @@ export const TILE_ASPECT = TILE_W / TILE_H; // 0.75 (3:4)
 
 export function getFileKey(file: File): string {
   return `${file.name}:${file.size}:${file.lastModified}`;
+}
+
+export function getUrlSourceKey(url: string): string {
+  return `url:${url}`;
+}
+
+export function createFileSource(file: File, customPath?: string): MediaSource {
+  const relPath =
+    (file as File & { webkitRelativePath?: string }).webkitRelativePath?.trim() || '';
+  return {
+    kind: 'file',
+    key: getFileKey(file),
+    file,
+    mediaType: file.type.startsWith('video/') ? 'video' : 'image',
+    name: file.name,
+    path: customPath?.trim() || relPath || file.name,
+    size: file.size,
+    lastModified: file.lastModified,
+  };
+}
+
+export function validateMediaUrl(
+  raw: string,
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'URLを入力してください。' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: '有効なURL形式（https://...）で入力してください。' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'http:// または https:// で始まるURLのみ指定できます。' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+export function inferMediaTypeFromUrl(url: string): 'image' | 'video' {
+  try {
+    const pathname = new URL(url).pathname.toLowerCase();
+    if (/\.(mp4|webm|mov|m4v|ogv|ogg|mkv)$/.test(pathname)) return 'video';
+  } catch {
+    // ignore invalid URL
+  }
+  return 'image';
+}
+
+export function deriveNameFromUrl(url: string): string {
+  try {
+    const parts = new URL(url).pathname.split('/').filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last) return decodeURIComponent(last).slice(0, 48);
+  } catch {
+    // ignore decode errors
+  }
+  return 'URLメディア';
+}
+
+export function createUrlSource(
+  url: string,
+  mediaType?: 'image' | 'video',
+  name?: string,
+): MediaSource {
+  const resolvedType = mediaType ?? inferMediaTypeFromUrl(url);
+  return {
+    kind: 'url',
+    key: getUrlSourceKey(url),
+    url,
+    mediaType: resolvedType,
+    name: name?.trim() || deriveNameFromUrl(url),
+    path: url,
+  };
 }
 
 export function clampCropRect(rect: CropRect): CropRect {
@@ -66,6 +172,38 @@ export function computeCenteredCrop(srcW: number, srcH: number): CropRect {
     w: cw / safeW,
     h: ch / safeH,
   });
+}
+
+function sourceMetadataFields(source: MediaSource): Pick<
+  CustomTileItem,
+  | 'sourceKey'
+  | 'sourceKind'
+  | 'sourcePath'
+  | 'sourceUrl'
+  | 'sourceFileName'
+  | 'sourceFileSize'
+  | 'sourceFileLastModified'
+> {
+  if (source.kind === 'url') {
+    return {
+      sourceKey: source.key,
+      sourceKind: 'url',
+      sourcePath: source.url,
+      sourceUrl: source.url,
+    };
+  }
+  return {
+    sourceKey: source.key,
+    sourceKind: 'file',
+    sourcePath: source.path,
+    sourceFileName: source.file.name,
+    sourceFileSize: fileSizeSafe(source.file),
+    sourceFileLastModified: source.file.lastModified,
+  };
+}
+
+function fileSizeSafe(file: File): number {
+  return Number.isFinite(file.size) ? file.size : 0;
 }
 
 function computeSignature(canvas: HTMLCanvasElement): number[] {
@@ -150,10 +288,16 @@ function cropToTileDataUrl(
     ctx.fillRect(0, 0, TILE_W, TILE_H);
     ctx.drawImage(source, sx, sy, sw, sh, 0, 0, TILE_W, TILE_H);
   }
-  return {
-    dataUrl: out.toDataURL('image/jpeg', 0.86),
-    signature: computeSignature(out),
-  };
+  try {
+    return {
+      dataUrl: out.toDataURL('image/jpeg', 0.86),
+      signature: computeSignature(out),
+    };
+  } catch {
+    throw new Error(
+      'このURLのメディアはCORS制限により読み取れません。ローカルファイルとして保存してから選択してください。',
+    );
+  }
 }
 
 function selectDistinctCandidates(
@@ -193,16 +337,39 @@ function selectDistinctCandidates(
   return chosen;
 }
 
-function loadImageElement(file: File): Promise<{ img: HTMLImageElement; url: string }> {
+function openSourceUrl(source: MediaSource): { url: string; revoke: () => void; isRemote: boolean } {
+  if (source.kind === 'url') {
+    return { url: source.url, revoke: () => {}, isRemote: true };
+  }
+  const url = URL.createObjectURL(source.file);
+  return {
+    url,
+    revoke: () => URL.revokeObjectURL(url),
+    isRemote: false,
+  };
+}
+
+export function loadImageElementFromSource(
+  source: MediaSource,
+): Promise<{ img: HTMLImageElement; cleanup: () => void }> {
+  const opened = openSourceUrl(source);
   return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => resolve({ img, url });
+    if (opened.isRemote) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => resolve({ img, cleanup: opened.revoke });
     img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('画像を読み込めませんでした'));
+      opened.revoke();
+      reject(
+        new Error(
+          opened.isRemote
+            ? `URLから画像を読み込めませんでした（CORS制限または無効なURLの可能性があります）: ${source.name}`
+            : `画像を読み込めませんでした: ${source.name}`,
+        ),
+      );
     };
-    img.src = url;
+    img.src = opened.url;
   });
 }
 
@@ -222,50 +389,25 @@ function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
   });
 }
 
-/**
- * Renders a normalized cropRect from an image File into a crisp 3:4 tile dataUrl.
- */
-export async function renderImageCrop(
-  file: File,
-  cropRect: CropRect,
-): Promise<{ dataUrl: string; width: number; height: number; cropRect: CropRect }> {
-  const { img, url } = await loadImageElement(file);
-  try {
-    const natW = img.naturalWidth || 1;
-    const natH = img.naturalHeight || 1;
-    const rect = clampCropRect(cropRect);
-    const sx = rect.x * natW;
-    const sy = rect.y * natH;
-    const sw = Math.max(1, rect.w * natW);
-    const sh = Math.max(1, rect.h * natH);
-    const { dataUrl } = cropToTileDataUrl(img, sx, sy, sw, sh);
-    return { dataUrl, width: natW, height: natH, cropRect: rect };
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-/**
- * Seeks a video File to `timeMs` (milliseconds) and renders the cropped 3:4 tile frame.
- */
-export async function renderVideoFrameAtMs(
-  file: File,
-  timeMs: number,
-  cropRect?: CropRect,
-): Promise<{
-  dataUrl: string;
-  durationMs: number;
-  width: number;
-  height: number;
-  cropRect: CropRect;
-  clampedMs: number;
-}> {
-  const url = URL.createObjectURL(file);
+async function openVideoElementFromSource(
+  source: MediaSource,
+): Promise<{ video: HTMLVideoElement; durationMs: number; vw: number; vh: number; cleanup: () => void }> {
+  const opened = openSourceUrl(source);
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
-  video.src = url;
+  if (opened.isRemote) {
+    video.crossOrigin = 'anonymous';
+  }
+  video.src = opened.url;
+
+  const cleanup = () => {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    opened.revoke();
+  };
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -277,16 +419,79 @@ export async function renderVideoFrameAtMs(
       const onError = () => {
         video.removeEventListener('loadedmetadata', onLoaded);
         video.removeEventListener('error', onError);
-        reject(new Error('動画を読み込めませんでした'));
+        reject(
+          new Error(
+            opened.isRemote
+              ? `URLから動画を読み込めませんでした（CORS制限または無効なURLの可能性があります）: ${source.name}`
+              : `動画を読み込めませんでした: ${source.name}`,
+          ),
+        );
       };
       video.addEventListener('loadedmetadata', onLoaded);
       video.addEventListener('error', onError);
     });
 
-    const durationMs = Math.max(1, Math.round((Number.isFinite(video.duration) ? video.duration : 1) * 1000));
-    const clampedMs = Math.max(0, Math.min(durationMs, Math.round(timeMs)));
+    const durationMs = Math.max(
+      1,
+      Math.round((Number.isFinite(video.duration) ? video.duration : 1) * 1000),
+    );
     const vw = video.videoWidth || 640;
     const vh = video.videoHeight || 360;
+    return { video, durationMs, vw, vh, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+/**
+ * Renders a normalized cropRect from a MediaSource (image File or URL) into a crisp 3:4 tile dataUrl.
+ */
+export async function renderImageCropFromSource(
+  source: MediaSource,
+  cropRect: CropRect,
+): Promise<{ dataUrl: string; width: number; height: number; cropRect: CropRect }> {
+  const { img, cleanup } = await loadImageElementFromSource(source);
+  try {
+    const natW = img.naturalWidth || 1;
+    const natH = img.naturalHeight || 1;
+    const rect = clampCropRect(cropRect);
+    const sx = rect.x * natW;
+    const sy = rect.y * natH;
+    const sw = Math.max(1, rect.w * natW);
+    const sh = Math.max(1, rect.h * natH);
+    const { dataUrl } = cropToTileDataUrl(img, sx, sy, sw, sh);
+    return { dataUrl, width: natW, height: natH, cropRect: rect };
+  } finally {
+    cleanup();
+  }
+}
+
+export async function renderImageCrop(
+  file: File,
+  cropRect: CropRect,
+): Promise<{ dataUrl: string; width: number; height: number; cropRect: CropRect }> {
+  return renderImageCropFromSource(createFileSource(file), cropRect);
+}
+
+/**
+ * Seeks a MediaSource (video File or URL) to `timeMs` and renders the cropped 3:4 tile frame.
+ */
+export async function renderVideoFrameAtMsFromSource(
+  source: MediaSource,
+  timeMs: number,
+  cropRect?: CropRect,
+): Promise<{
+  dataUrl: string;
+  durationMs: number;
+  width: number;
+  height: number;
+  cropRect: CropRect;
+  clampedMs: number;
+}> {
+  const { video, durationMs, vw, vh, cleanup } = await openVideoElementFromSource(source);
+  try {
+    const clampedMs = Math.max(0, Math.min(durationMs, Math.round(timeMs)));
     const rect = cropRect ? clampCropRect(cropRect) : computeCenteredCrop(vw, vh);
 
     await seekVideo(video, clampedMs / 1000);
@@ -305,16 +510,27 @@ export async function renderVideoFrameAtMs(
       clampedMs,
     };
   } finally {
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
-    URL.revokeObjectURL(url);
+    cleanup();
   }
+}
+
+export async function renderVideoFrameAtMs(
+  file: File,
+  timeMs: number,
+  cropRect?: CropRect,
+): Promise<{
+  dataUrl: string;
+  durationMs: number;
+  width: number;
+  height: number;
+  cropRect: CropRect;
+  clampedMs: number;
+}> {
+  return renderVideoFrameAtMsFromSource(createFileSource(file), timeMs, cropRect);
 }
 
 /**
  * Generates `targetCount` distinct random timestamps (in ms) across `[0, durationMs]`.
- * Uses jittered stratification so timestamps feel truly random while covering the full video length.
  */
 export function generateRandomTimestampsMs(durationMs: number, count: number): number[] {
   const safeDur = Math.max(1, Math.round(durationMs));
@@ -333,7 +549,6 @@ export function generateRandomTimestampsMs(durationMs: number, count: number): n
     times.push(Math.max(0, Math.min(maxMs, Math.round(raw))));
   }
 
-  // Shuffle order so tile IDs are not forced chronological
   for (let i = times.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [times[i], times[j]] = [times[j], times[i]];
@@ -342,16 +557,15 @@ export function generateRandomTimestampsMs(durationMs: number, count: number): n
 }
 
 /**
- * Automatically recognizes salient distinct regions in an image and records their normalized cropRects
- * so the user can manually drag/resize any tile's visible crop region afterward.
+ * Automatically recognizes salient distinct regions in an image source (File or URL).
  */
-export async function extractTilesFromImage(
-  file: File,
+export async function extractTilesFromImageSource(
+  source: MediaSource,
   targetCount: number,
   seedOffset = 0,
 ): Promise<Omit<CustomTileItem, 'id'>[]> {
-  const { img, url } = await loadImageElement(file);
-  const sourceKey = getFileKey(file);
+  const { img, cleanup } = await loadImageElementFromSource(source);
+  const meta = sourceMetadataFields(source);
   try {
     const natW = img.naturalWidth || 1;
     const natH = img.naturalHeight || 1;
@@ -366,13 +580,20 @@ export async function extractTilesFromImage(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvasの初期化に失敗しました');
     ctx.drawImage(img, 0, 0, w, h);
-    const imgData = ctx.getImageData(0, 0, w, h);
+
+    let imgData: ImageData;
+    try {
+      imgData = ctx.getImageData(0, 0, w, h);
+    } catch {
+      throw new Error(
+        'このURLの画像はCORS制限により解析できません。ローカルファイルとして保存してから選択してください。',
+      );
+    }
 
     const candidates: CandidateCrop[] = [];
     const scaleFractions = [0.34, 0.52, 0.78];
     const jitter = (seedOffset % 7) * 0.04;
 
-    // Always include a clean centered full-height 3:4 crop so the whole image is represented too
     const centerRect = computeCenteredCrop(natW, natH);
     const centerCrop = cropToTileDataUrl(
       canvas,
@@ -438,56 +659,40 @@ export async function extractTilesFromImage(
     }
 
     const picked = selectDistinctCandidates(candidates, targetCount, 0.08);
-    const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 10) || '画像';
+    const baseName = source.name.replace(/\.[^.]+$/, '').slice(0, 10) || '画像';
     return picked.map((p, idx) => ({
       name: `${baseName}-${idx + 1}`,
       dataUrl: p.dataUrl,
       sourceType: 'image' as const,
-      sourceKey,
+      ...meta,
       cropRect: p.cropRect,
       sourceWidth: natW,
       sourceHeight: natH,
     }));
   } finally {
-    URL.revokeObjectURL(url);
+    cleanup();
   }
 }
 
-/**
- * Picks random timestamps (in ms) across the full video duration and renders each as a 3:4 tile.
- * Preserves `videoTimeMs` and `videoDurationMs` so every tile can be manually adjusted afterward.
- */
-export async function extractRandomTilesFromVideo(
+export async function extractTilesFromImage(
   file: File,
   targetCount: number,
+  seedOffset = 0,
 ): Promise<Omit<CustomTileItem, 'id'>[]> {
-  const url = URL.createObjectURL(file);
-  const sourceKey = getFileKey(file);
-  const video = document.createElement('video');
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = 'auto';
-  video.src = url;
+  return extractTilesFromImageSource(createFileSource(file), targetCount, seedOffset);
+}
+
+/**
+ * Picks random timestamps (in ms) across a video source (File or URL).
+ */
+export async function extractRandomTilesFromVideoSource(
+  source: MediaSource,
+  targetCount: number,
+): Promise<Omit<CustomTileItem, 'id'>[]> {
+  const { video, durationMs, vw, vh, cleanup } = await openVideoElementFromSource(source);
+  const meta = sourceMetadataFields(source);
 
   try {
-    await new Promise<void>((resolve, reject) => {
-      const onLoaded = () => {
-        video.removeEventListener('loadedmetadata', onLoaded);
-        video.removeEventListener('error', onError);
-        resolve();
-      };
-      const onError = () => {
-        video.removeEventListener('loadedmetadata', onLoaded);
-        video.removeEventListener('error', onError);
-        reject(new Error('動画を読み込めませんでした'));
-      };
-      video.addEventListener('loadedmetadata', onLoaded);
-      video.addEventListener('error', onError);
-    });
-
-    const durationMs = Math.max(1, Math.round((Number.isFinite(video.duration) ? video.duration : 1) * 1000));
-    const vw = video.videoWidth || 640;
-    const vh = video.videoHeight || 360;
     const defaultRect = computeCenteredCrop(vw, vh);
 
     const canvas = document.createElement('canvas');
@@ -498,7 +703,7 @@ export async function extractRandomTilesFromVideo(
     if (!ctx) throw new Error('Canvasの初期化に失敗しました');
 
     const timestamps = generateRandomTimestampsMs(durationMs, targetCount);
-    const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 10) || '動画';
+    const baseName = source.name.replace(/\.[^.]+$/, '').slice(0, 10) || '動画';
     const items: Omit<CustomTileItem, 'id'>[] = [];
 
     for (let i = 0; i < timestamps.length; i++) {
@@ -506,8 +711,15 @@ export async function extractRandomTilesFromVideo(
       await seekVideo(video, chosenMs / 1000);
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-      // Briefly retry once if the random frame happens to be pitch-black fade
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      let imgData: ImageData;
+      try {
+        imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      } catch {
+        throw new Error(
+          'このURLの動画はCORS制限により読み取れません。ローカルファイルとして保存してから選択してください。',
+        );
+      }
+
       const { meanLuma } = computeRegionEnergy(imgData, 0, 0, canvas.width, canvas.height);
       if (meanLuma < 12 && durationMs > 200) {
         chosenMs = Math.round(Math.random() * Math.max(1, durationMs - 20));
@@ -525,7 +737,7 @@ export async function extractRandomTilesFromVideo(
         name: `${baseName}-${i + 1}`,
         dataUrl,
         sourceType: 'video',
-        sourceKey,
+        ...meta,
         cropRect: defaultRect,
         sourceWidth: vw,
         sourceHeight: vh,
@@ -536,45 +748,71 @@ export async function extractRandomTilesFromVideo(
 
     return items;
   } finally {
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
-    URL.revokeObjectURL(url);
+    cleanup();
   }
 }
 
+export async function extractRandomTilesFromVideo(
+  file: File,
+  targetCount: number,
+): Promise<Omit<CustomTileItem, 'id'>[]> {
+  return extractRandomTilesFromVideoSource(createFileSource(file), targetCount);
+}
+
 /**
- * Extracts custom tile images from one or more uploaded images and/or videos.
- * - Images: auto-detected 3:4 regions (user can drag-crop any tile manually afterward)
- * - Videos: random timestamps in ms across each video's length (user can edit ms manually afterward)
+ * Extracts custom tile images from one or more MediaSources (local files and/or remote URLs).
  */
+export async function extractTilesFromSources(
+  sources: MediaSource[],
+  targetCount: number,
+  seedOffset = 0,
+): Promise<{ tiles: CustomTileItem[]; errors: string[] }> {
+  if (sources.length === 0) return { tiles: [], errors: [] };
+  const perSource = Math.max(1, Math.ceil(targetCount / sources.length));
+  const collected: Omit<CustomTileItem, 'id'>[] = [];
+  const errors: string[] = [];
+
+  for (let i = 0; i < sources.length; i++) {
+    const source = sources[i];
+    const remainingSlots = Math.max(1, targetCount - collected.length);
+    const takeCount = i === sources.length - 1 ? remainingSlots : Math.min(perSource, remainingSlots);
+
+    try {
+      if (source.mediaType === 'video') {
+        const items = await extractRandomTilesFromVideoSource(source, takeCount);
+        collected.push(...items);
+      } else {
+        const items = await extractTilesFromImageSource(source, takeCount, seedOffset);
+        collected.push(...items);
+      }
+    } catch (err) {
+      errors.push(
+        err instanceof Error
+          ? err.message
+          : `メディアの読み込みに失敗しました: ${source.name}`,
+      );
+    }
+  }
+
+  return {
+    tiles: collected.slice(0, targetCount).map((item, idx) => ({
+      ...item,
+      id: idx,
+    })),
+    errors,
+  };
+}
+
 export async function extractTilesFromFiles(
   files: File[],
   targetCount: number,
   seedOffset = 0,
 ): Promise<CustomTileItem[]> {
-  if (files.length === 0) return [];
-  const perFile = Math.max(1, Math.ceil(targetCount / files.length));
-  const collected: Omit<CustomTileItem, 'id'>[] = [];
-
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    const remainingSlots = Math.max(1, targetCount - collected.length);
-    const takeCount = i === files.length - 1 ? remainingSlots : Math.min(perFile, remainingSlots);
-
-    if (file.type.startsWith('video/')) {
-      const items = await extractRandomTilesFromVideo(file, takeCount);
-      collected.push(...items);
-    } else if (file.type.startsWith('image/')) {
-      const items = await extractTilesFromImage(file, takeCount, seedOffset);
-      collected.push(...items);
-    }
+  const result = await extractTilesFromSources(files.map((f) => createFileSource(f)), targetCount, seedOffset);
+  if (result.tiles.length === 0 && result.errors.length > 0) {
+    throw new Error(result.errors[0]);
   }
-
-  return collected.slice(0, targetCount).map((item, idx) => ({
-    ...item,
-    id: idx,
-  }));
+  return result.tiles;
 }
 
 export function formatMs(ms: number): string {

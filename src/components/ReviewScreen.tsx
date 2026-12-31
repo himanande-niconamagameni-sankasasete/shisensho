@@ -8,6 +8,7 @@ import {
   Play,
   RotateCcw,
   SlidersHorizontal,
+  Trophy,
 } from 'lucide-react';
 import {
   Coord,
@@ -51,6 +52,9 @@ interface ReviewScreenProps {
   maxCombo: number;
   isNewHighScore: boolean;
   isNewBestTime: boolean;
+  previousModeHighScore: number | null;
+  previousDifficultyHighScore: number | null;
+  onOpenScoreboard: () => void;
   onReplaySame: () => void;
   onBackToSetup: () => void;
 }
@@ -85,6 +89,9 @@ export const ReviewScreen: React.FC<ReviewScreenProps> = ({
   maxCombo,
   isNewHighScore,
   isNewBestTime,
+  previousModeHighScore,
+  previousDifficultyHighScore,
+  onOpenScoreboard,
   onReplaySame,
   onBackToSetup,
 }) => {
@@ -272,7 +279,15 @@ export const ReviewScreen: React.FC<ReviewScreenProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenScoreboard}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] ring-1 ring-amber-300/35 text-xs sm:text-sm font-medium text-amber-200 transition-colors whitespace-nowrap"
+          >
+            <Trophy className="w-4 h-4" />
+            <span>スコアボード</span>
+          </button>
           <button
             type="button"
             onClick={onBackToSetup}
@@ -304,6 +319,39 @@ export const ReviewScreen: React.FC<ReviewScreenProps> = ({
               </span>
               <span className="text-xs text-amber-200/80">点</span>
             </div>
+          </div>
+
+          {/* Previous Same-Mode High Score Comparison Banner */}
+          <div className="mb-3.5 px-3.5 py-2.5 rounded-lg bg-black/30 ring-1 ring-white/10 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-emerald-100/75">過去の同モード最高得点</span>
+              {previousModeHighScore === null ? (
+                <span className="font-semibold text-amber-200">初記録</span>
+              ) : (
+                <>
+                  <span className="font-mono font-bold text-[#F7F1E3]">
+                    {previousModeHighScore.toLocaleString()}点
+                  </span>
+                  {scoreBreakdown.totalScore > previousModeHighScore ? (
+                    <span className="font-semibold text-amber-300">
+                      （+{(scoreBreakdown.totalScore - previousModeHighScore).toLocaleString()}点 更新）
+                    </span>
+                  ) : scoreBreakdown.totalScore === previousModeHighScore ? (
+                    <span className="font-medium text-emerald-200">（同点タイ）</span>
+                  ) : (
+                    <span className="text-emerald-100/60">
+                      （差 −{(previousModeHighScore - scoreBreakdown.totalScore).toLocaleString()}点）
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+            {previousDifficultyHighScore !== null &&
+              previousDifficultyHighScore !== previousModeHighScore && (
+                <span className="text-[11px] text-emerald-100/65">
+                  {diff.label}全体 過去最高: {previousDifficultyHighScore.toLocaleString()}点
+                </span>
+              )}
           </div>
 
           <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-2 text-xs sm:text-[13px] tabular-nums">

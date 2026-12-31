@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { HelpCircle, Layers, Play, Sparkles, X, ZoomIn } from 'lucide-react';
+import { HelpCircle, Layers, Play, Sparkles, Trophy, X, ZoomIn } from 'lucide-react';
 import {
   BoardMode,
   DIFFICULTIES,
@@ -14,7 +14,8 @@ import {
   buildLayoutMask,
   formatLayoutLabel,
 } from '../game/layouts';
-import { CustomTileItem } from '../game/mediaExtractor';
+import type { DifficultyStatsMap } from '../game/cookies';
+import { CustomTileItem, MediaSource } from '../game/mediaExtractor';
 import { SecretModePanel } from './SecretModePanel';
 import { TileGalleryModal } from './TileGalleryModal';
 
@@ -23,6 +24,7 @@ export interface BestRecord {
   bestTimeSec?: number;
   bestPairs: number;
   helpUsed: number;
+  playCount?: number;
   date: string;
 }
 
@@ -41,13 +43,15 @@ export function getRecordKey(
 interface SetupScreenProps {
   settings: GameSettings;
   bestRecords: Record<string, BestRecord>;
-  secretFiles: File[];
+  difficultyStats: DifficultyStatsMap;
+  secretSources: MediaSource[];
   customTiles: CustomTileItem[];
   secretTargetCount: number;
   onChangeSecretTargetCount: (count: number) => void;
-  onChangeSecretFiles: (files: File[]) => void;
+  onChangeSecretSources: (sources: MediaSource[]) => void;
   onChangeCustomTiles: (tiles: CustomTileItem[]) => void;
   onChangeSettings: (next: GameSettings) => void;
+  onOpenScoreboard: () => void;
   onStart: () => void;
 }
 
@@ -136,18 +140,21 @@ const MISTAKE_LIMIT_PRESETS: { label: string; value: number | null }[] = [
 export const SetupScreen: React.FC<SetupScreenProps> = ({
   settings,
   bestRecords,
-  secretFiles,
+  difficultyStats,
+  secretSources,
   customTiles,
   secretTargetCount,
   onChangeSecretTargetCount,
-  onChangeSecretFiles,
+  onChangeSecretSources,
   onChangeCustomTiles,
   onChangeSettings,
+  onOpenScoreboard,
   onStart,
 }) => {
   const [showRules, setShowRules] = useState(false);
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [galleryOrigin, setGalleryOrigin] = useState<'standard' | 'secret'>('standard');
+  const [galleryReturnAnchor, setGalleryReturnAnchor] = useState<'layout' | 'secret'>('layout');
   const titleTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
   const secretSectionRef = useRef<HTMLDivElement | null>(null);
   const layoutSectionRef = useRef<HTMLElement | null>(null);
@@ -252,18 +259,26 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
           </span>
           <span aria-hidden="true">·</span>
           <span>{settings.boardMode === 'deadlock' ? '手詰まり有り' : 'クリア保証'}</span>
-          {currentRecord && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span>最高 {currentRecord.highScore.toLocaleString()}点</span>
-              {currentRecord.bestTimeSec !== undefined && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>最速 {formatTime(currentRecord.bestTimeSec)}</span>
-                </>
-              )}
-            </>
-          )}
+          {(() => {
+            const ds = difficultyStats[settings.difficulty];
+            if (ds.playCount === 0 && !currentRecord) return null;
+            return (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  最高 {Math.max(ds.highScore, currentRecord?.highScore ?? 0).toLocaleString()}点
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>プレー {ds.playCount}回</span>
+                {(currentRecord?.bestTimeSec ?? ds.bestTimeSec) !== undefined && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>最速 {formatTime((currentRecord?.bestTimeSec ?? ds.bestTimeSec)!)}</span>
+                  </>
+                )}
+              </>
+            );
+          })()}
         </div>
       </div>
 
@@ -273,14 +288,15 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
         {settings.secretMode && (
           <div ref={secretSectionRef} className="space-y-6">
             <SecretModePanel
-              files={secretFiles}
+              sources={secretSources}
               customTiles={customTiles}
               targetCount={secretTargetCount}
               onChangeTargetCount={onChangeSecretTargetCount}
-              onChangeFiles={onChangeSecretFiles}
+              onChangeSources={onChangeSecretSources}
               onChangeCustomTiles={onChangeCustomTiles}
               onOpenGallery={() => {
                 setGalleryOrigin('secret');
+                setGalleryReturnAnchor('secret');
                 setGalleryOpen(true);
               }}
             />
@@ -486,7 +502,8 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
             <button
               type="button"
               onClick={() => {
-                setGalleryOrigin('standard');
+                setGalleryOrigin(settings.secretMode ? 'secret' : 'standard');
+                setGalleryReturnAnchor('layout');
                 setGalleryOpen(true);
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.15] ring-1 ring-white/12 text-xs font-medium text-amber-200 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-300"
@@ -501,15 +518,26 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
 
         {/* Difficulty */}
         <section>
-          <div className="flex items-baseline justify-between mb-3">
-            <h2 className="text-sm font-semibold text-[#F4EFE4]">難易度</h2>
-            <span className="text-xs text-emerald-100/60 tabular-nums">
-              {currentDiff.subtitle} · 基準難易度ボーナス {currentDiff.difficultyBonusBase.toLocaleString()}点
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+              <h2 className="text-sm font-semibold text-[#F4EFE4]">難易度</h2>
+              <span className="text-xs text-emerald-100/60 tabular-nums">
+                {currentDiff.subtitle} · 基準ボーナス {currentDiff.difficultyBonusBase.toLocaleString()}点（最高得点・回数はクッキー保存）
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenScoreboard}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.15] ring-1 ring-amber-300/35 text-xs font-medium text-amber-200 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-300"
+            >
+              <Trophy className="w-3.5 h-3.5" />
+              <span>スコアボード</span>
+            </button>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             {DIFFICULTIES.map((diff) => {
               const active = settings.difficulty === diff.id;
+              const stat = difficultyStats[diff.id];
               const rec =
                 bestRecords[
                   getRecordKey(
@@ -520,6 +548,8 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
                     settings.pyramidStacking,
                   )
                 ];
+              const overallBest = Math.max(stat.highScore, rec?.highScore ?? 0);
+              const hasPlayed = stat.playCount > 0 || Boolean(rec);
               return (
                 <button
                   key={diff.id}
@@ -535,13 +565,24 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
                   <span className="mt-1 text-xs text-emerald-100/65 tabular-nums whitespace-nowrap">
                     {diff.subtitle}
                   </span>
-                  {rec ? (
-                    <span className="mt-1.5 text-[11px] text-amber-200/85 tabular-nums whitespace-nowrap">
-                      最高 {rec.highScore.toLocaleString()}点
-                    </span>
+                  {hasPlayed ? (
+                    <div className="mt-1.5 space-y-0.5 text-[11px] tabular-nums">
+                      <div className="text-amber-200/95 font-semibold whitespace-nowrap">
+                        最高 {overallBest.toLocaleString()}点
+                      </div>
+                      <div className="text-emerald-100/70 whitespace-nowrap">
+                        プレー {stat.playCount}回
+                        {stat.clearCount > 0 ? `（クリア${stat.clearCount}）` : ''}
+                      </div>
+                      {rec && rec.highScore !== overallBest && (
+                        <div className="text-emerald-100/50 whitespace-nowrap">
+                          この設定 {rec.highScore.toLocaleString()}点
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <span className="mt-1.5 text-[11px] text-emerald-100/40 tabular-nums whitespace-nowrap">
-                      未記録
+                      未プレー
                     </span>
                   )}
                 </button>
@@ -1051,6 +1092,15 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
             <div className="flex flex-wrap items-center gap-4">
               <button
                 type="button"
+                onClick={onOpenScoreboard}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-200/90 hover:text-amber-200 transition-colors whitespace-nowrap"
+              >
+                <Trophy className="w-4 h-4" />
+                <span>スコアボード</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowRules((v) => !v)}
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-100/75 hover:text-[#F4EFE4] transition-colors whitespace-nowrap"
               >
@@ -1104,7 +1154,7 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
                 <li>・<strong>塊（2〜4分割）</strong>：空き通路で区切られた複数の島に牌を配置します。</li>
                 <li>・<strong>ピラミッド（2〜5段）</strong>：上に牌が重なっていない露出した牌だけ選択でき、上段から崩していく立体配置です。<strong>芋積み上げ</strong>（縦揃え）と<strong>馬積み上げ</strong>（半マスずらし）を選べ、馬積みでは取れない牌を暗くするか標準表示のままかも設定できます。</li>
                 <li>・<strong>塊 × ピラミッド</strong>：2〜4分割の島それぞれを2〜5段のピラミッドで積み上げた複合配置です。</li>
-                <li>・<strong>裏モード</strong>：画像はマウスドラッグで表示範囲を手動調整でき、動画は動画長内でランダムに時間(ms)を指定したあと各牌ごとにmsを手動変更できます。</li>
+                <li>・<strong>裏モード</strong>：ファイルまたはURLから画像・動画を取り込み、範囲ドラッグや動画時間(ms)を調整できます。著作権保護のため画像データは保存せず、パス/URL・切り抜き範囲・動画msのみのレシピとして保存・再現できます。</li>
               </ul>
             </div>
             <div className="h-px bg-white/10" />
@@ -1130,13 +1180,19 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
         <TileGalleryModal
           customTiles={customTiles}
           defaultTab={
-            galleryOrigin === 'secret' && customTiles.length > 0 ? 'custom' : 'standard'
+            (settings.secretMode || galleryOrigin === 'secret') && customTiles.length > 0
+              ? 'custom'
+              : 'standard'
           }
-          origin={galleryOrigin}
+          origin={settings.secretMode ? 'secret' : galleryOrigin}
           onClose={() => {
+            const shouldEnsureSecret = galleryOrigin === 'secret' || settings.secretMode;
             setGalleryOpen(false);
+            if (shouldEnsureSecret && !settings.secretMode) {
+              onChangeSettings({ ...settings, secretMode: true, showTileStrip: true });
+            }
             window.requestAnimationFrame(() => {
-              if (galleryOrigin === 'secret') {
+              if (galleryReturnAnchor === 'secret') {
                 secretSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
               } else {
                 layoutSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });

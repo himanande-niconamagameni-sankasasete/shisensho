@@ -18,6 +18,7 @@ import {
 import { ActiveTileStrip } from './components/ActiveTileStrip';
 import { BoardView } from './components/BoardView';
 import { ReviewScreen } from './components/ReviewScreen';
+import { ScoreboardModal } from './components/ScoreboardModal';
 import { BestRecord, SetupScreen, getRecordKey } from './components/SetupScreen';
 import {
   ConnectionPath,
@@ -46,8 +47,22 @@ import {
   isCellExposed,
   sameCoord3D,
 } from './game/layeredEngine';
+import {
+  BEST_RECORDS_COOKIE_PREFIX,
+  DifficultyStatsMap,
+  getChunkedCookie,
+  loadDifficultyStatsFromCookie,
+  saveDifficultyStatsToCookie,
+  setChunkedCookie,
+} from './game/cookies';
 import { LayoutConfig, PyramidStackingMode, formatLayoutLabel } from './game/layouts';
-import { CustomTileItem } from './game/mediaExtractor';
+import { CustomTileItem, MediaSource } from './game/mediaExtractor';
+import {
+  ScoreHistoryEntry,
+  appendScoreHistory,
+  clearScoreHistory,
+  loadScoreHistory,
+} from './game/scoreHistory';
 import { soundEngine } from './game/sound';
 
 type AppPhase = 'TITLE' | 'PLAYING' | 'PAUSED' | 'REVIEW';
@@ -161,12 +176,34 @@ function loadSettings(): GameSettings {
 
 function loadBestRecords(): Record<string, BestRecord> {
   try {
-    const raw = localStorage.getItem(BEST_KEY);
+    const raw = getChunkedCookie(BEST_RECORDS_COOKIE_PREFIX) ?? localStorage.getItem(BEST_KEY);
     if (!raw) return {};
     return JSON.parse(raw) as Record<string, BestRecord>;
   } catch {
     return {};
   }
+}
+
+function loadMergedDifficultyStats(records: Record<string, BestRecord>): DifficultyStatsMap {
+  const stats = loadDifficultyStatsFromCookie();
+  // Merge any higher scores from legacy localStorage bestRecords so prior scores are never lost
+  for (const [key, rec] of Object.entries(records)) {
+    const prefix = key.split('_')[0] as 'easy' | 'normal' | 'hard' | 'master';
+    if (!(prefix in stats) || !rec) continue;
+    if (rec.highScore > stats[prefix].highScore) {
+      stats[prefix].highScore = rec.highScore;
+    }
+    if (
+      rec.bestTimeSec !== undefined &&
+      (stats[prefix].bestTimeSec === undefined || rec.bestTimeSec < stats[prefix].bestTimeSec!)
+    ) {
+      stats[prefix].bestTimeSec = rec.bestTimeSec;
+    }
+    if (stats[prefix].playCount === 0 && rec.playCount && rec.playCount > 0) {
+      stats[prefix].playCount += rec.playCount;
+    }
+  }
+  return stats;
 }
 
 const FELT_BG_URL = '/src/assets/images/mahjong_table_felt_1798586331184.jpg';
@@ -175,6 +212,13 @@ export default function App() {
   const [phase, setPhase] = useState<AppPhase>('TITLE');
   const [settings, setSettings] = useState<GameSettings>(loadSettings);
   const [bestRecords, setBestRecords] = useState<Record<string, BestRecord>>(loadBestRecords);
+  const [difficultyStats, setDifficultyStats] = useState<DifficultyStatsMap>(() =>
+    loadMergedDifficultyStats(loadBestRecords()),
+  );
+  const [scoreHistory, setScoreHistory] = useState<ScoreHistoryEntry[]>(loadScoreHistory);
+  const [scoreboardOpen, setScoreboardOpen] = useState(false);
+  const [previousModeHighScore, setPreviousModeHighScore] = useState<number | null>(null);
+  const [previousDifficultyHighScore, setPreviousDifficultyHighScore] = useState<number | null>(null);
   const [muted, setMuted] = useState<boolean>(() => {
     try {
       return localStorage.getItem(MUTE_KEY) === 'true';
@@ -183,8 +227,8 @@ export default function App() {
     }
   });
 
-  // Secret mode uploaded media (kept in memory only, never persisted to localStorage)
-  const [secretFiles, setSecretFiles] = useState<File[]>([]);
+  // Secret mode uploaded/URL media sources (kept in memory only, never persisted to localStorage)
+  const [secretSources, setSecretSources] = useState<MediaSource[]>([]);
   const [customTiles, setCustomTiles] = useState<CustomTileItem[]>([]);
   const [secretTargetCount, setSecretTargetCount] = useState<number>(12);
   const [tileStripSizePx, setTileStripSizePx] = useState<number>(() => {
@@ -419,42 +463,92 @@ export default function App() {
         reason === 'cleared' &&
         (!existing || existing.bestTimeSec === undefined || finalElapsed < existing.bestTimeSec);
 
+      // Snapshot previous high scores BEFORE updating records so ReviewScreen shows true comparison
+      const diffId = settings.difficulty;
+      const prevDiffStat = difficultyStats[diffId];
+      setPreviousModeHighScore(existing ? existing.highScore : null);
+      setPreviousDifficultyHighScore(prevDiffStat.playCount > 0 ? prevDiffStat.highScore : null);
+
       setIsNewHighScore(newHighScore);
       setIsNewBestTime(newBestTime);
 
-      if (newHighScore || newBestTime || !existing || pairsTaken > existing.bestPairs) {
-        const updatedRecord: BestRecord = {
-          highScore: Math.max(existing?.highScore ?? 0, breakdown.totalScore),
+      // Always increment playCount and update per-mode & per-difficulty stats in cookies
+      const updatedRecord: BestRecord = {
+        highScore: Math.max(existing?.highScore ?? 0, breakdown.totalScore),
+        bestTimeSec:
+          reason === 'cleared'
+            ? existing?.bestTimeSec !== undefined
+              ? Math.min(existing.bestTimeSec, Math.round(finalElapsed))
+              : Math.round(finalElapsed)
+            : existing?.bestTimeSec,
+        bestPairs: Math.max(existing?.bestPairs ?? 0, pairsTaken),
+        helpUsed: newHighScore ? finalHelpUsed : (existing?.helpUsed ?? finalHelpUsed),
+        playCount: (existing?.playCount ?? 0) + 1,
+        date: new Date().toISOString().slice(0, 10),
+      };
+      const updatedAll = { ...bestRecords, [key]: updatedRecord };
+      setBestRecords(updatedAll);
+      const serializedRecords = JSON.stringify(updatedAll);
+      try {
+        localStorage.setItem(BEST_KEY, serializedRecords);
+      } catch {
+        // ignore storage errors
+      }
+      setChunkedCookie(BEST_RECORDS_COOKIE_PREFIX, serializedRecords, 4);
+
+      const updatedDiffStats: DifficultyStatsMap = {
+        ...difficultyStats,
+        [diffId]: {
+          highScore: Math.max(prevDiffStat.highScore, breakdown.totalScore),
+          playCount: prevDiffStat.playCount + 1,
+          clearCount: prevDiffStat.clearCount + (reason === 'cleared' ? 1 : 0),
           bestTimeSec:
             reason === 'cleared'
-              ? existing?.bestTimeSec !== undefined
-                ? Math.min(existing.bestTimeSec, Math.round(finalElapsed))
+              ? prevDiffStat.bestTimeSec !== undefined
+                ? Math.min(prevDiffStat.bestTimeSec, Math.round(finalElapsed))
                 : Math.round(finalElapsed)
-              : existing?.bestTimeSec,
-          bestPairs: Math.max(existing?.bestPairs ?? 0, pairsTaken),
-          helpUsed: newHighScore ? finalHelpUsed : (existing?.helpUsed ?? finalHelpUsed),
-          date: new Date().toISOString().slice(0, 10),
-        };
-        const updatedAll = { ...bestRecords, [key]: updatedRecord };
-        setBestRecords(updatedAll);
-        try {
-          localStorage.setItem(BEST_KEY, JSON.stringify(updatedAll));
-        } catch {
-          // ignore storage errors
-        }
-      }
+              : prevDiffStat.bestTimeSec,
+        },
+      };
+      setDifficultyStats(updatedDiffStats);
+      saveDifficultyStatsToCookie(updatedDiffStats);
+
+      // Append result entry to Scoreboard history
+      const entry: ScoreHistoryEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        playedAt: new Date().toISOString(),
+        difficulty: diffId,
+        boardMode: settings.boardMode,
+        layoutType: settings.layoutType,
+        layoutLabel: activeLayoutLabel,
+        secretMode: Boolean(activeCustomTiles),
+        endReason: reason,
+        score: breakdown.totalScore,
+        pairsTaken,
+        totalPairs,
+        elapsedSec: Math.round(finalElapsed),
+        helpUsed: finalHelpUsed,
+        undoUsed: undoUsedCount,
+        mistakes: finalMistakes,
+        maxCombo,
+        isNewBest: newHighScore,
+      };
+      setScoreHistory((prev) => appendScoreHistory(prev, entry));
 
       setPhase('REVIEW');
     },
     [
       activeCustomTiles,
+      activeLayoutLabel,
       activeMoveTimeLimitSec,
       activeStackingMode,
       bestRecords,
       clearFeedbackTimers,
+      difficultyStats,
       initialSolution,
       isFullClearable,
       maxAchievablePairs,
+      maxCombo,
       mistakesCount,
       settings.boardMode,
       settings.difficulty,
@@ -973,13 +1067,15 @@ export default function App() {
           <SetupScreen
             settings={settings}
             bestRecords={bestRecords}
-            secretFiles={secretFiles}
+            difficultyStats={difficultyStats}
+            secretSources={secretSources}
             customTiles={customTiles}
             secretTargetCount={secretTargetCount}
             onChangeSecretTargetCount={setSecretTargetCount}
-            onChangeSecretFiles={setSecretFiles}
+            onChangeSecretSources={setSecretSources}
             onChangeCustomTiles={setCustomTiles}
             onChangeSettings={setSettings}
+            onOpenScoreboard={() => setScoreboardOpen(true)}
             onStart={() => startNewGame(settings)}
           />
         )}
@@ -1338,6 +1434,9 @@ export default function App() {
             maxCombo={maxCombo}
             isNewHighScore={isNewHighScore}
             isNewBestTime={isNewBestTime}
+            previousModeHighScore={previousModeHighScore}
+            previousDifficultyHighScore={previousDifficultyHighScore}
+            onOpenScoreboard={() => setScoreboardOpen(true)}
             onReplaySame={() => startNewGame(settings)}
             onBackToSetup={() => {
               clearFeedbackTimers();
@@ -1346,6 +1445,18 @@ export default function App() {
           />
         )}
       </main>
+
+      {scoreboardOpen && (
+        <ScoreboardModal
+          difficultyStats={difficultyStats}
+          history={scoreHistory}
+          onClearHistory={() => {
+            clearScoreHistory();
+            setScoreHistory([]);
+          }}
+          onClose={() => setScoreboardOpen(false)}
+        />
+      )}
     </div>
   );
 }

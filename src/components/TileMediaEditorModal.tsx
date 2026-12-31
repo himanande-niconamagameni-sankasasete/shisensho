@@ -3,6 +3,7 @@ import { Check, Dices, Maximize2, RotateCcw, X } from 'lucide-react';
 import {
   CropRect,
   CustomTileItem,
+  MediaSource,
   TILE_ASPECT,
   clampCropRect,
   computeCenteredCrop,
@@ -11,7 +12,7 @@ import {
 
 interface TileMediaEditorModalProps {
   tile: CustomTileItem;
-  file: File;
+  source: MediaSource;
   onApply: (updated: CustomTileItem) => void;
   onClose: () => void;
 }
@@ -78,12 +79,14 @@ function buildCropFromCorners(
 
 export const TileMediaEditorModal: React.FC<TileMediaEditorModalProps> = ({
   tile,
-  file,
+  source,
   onApply,
   onClose,
 }) => {
   const isVideo = tile.sourceType === 'video';
+  const isRemoteUrl = source.kind === 'url';
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [natSize, setNatSize] = useState<{ w: number; h: number }>({
     w: tile.sourceWidth || 640,
     h: tile.sourceHeight || 480,
@@ -101,14 +104,20 @@ export const TileMediaEditorModal: React.FC<TileMediaEditorModalProps> = ({
   const dragRef = useRef<DragMode | null>(null);
   const latestSeekRef = useRef<number>(tile.videoTimeMs ?? 0);
 
-  // Create and cleanly revoke object URL for the editor session
+  // Create and cleanly revoke object URL for local files, or bind URL directly for remote sources
   useEffect(() => {
-    const url = URL.createObjectURL(file);
+    setLoadError(null);
+    setMediaReady(false);
+    if (source.kind === 'url') {
+      setObjectUrl(source.url);
+      return;
+    }
+    const url = URL.createObjectURL(source.file);
     setObjectUrl(url);
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [file]);
+  }, [source]);
 
   // Draw live preview thumbnail whenever cropRect / media / frame updates
   const drawPreview = useCallback(() => {
@@ -278,7 +287,15 @@ export const TileMediaEditorModal: React.FC<TileMediaEditorModalProps> = ({
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
     drawPreview();
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    let dataUrl: string;
+    try {
+      dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    } catch {
+      setLoadError(
+        'このURLのメディアはCORS制限により保存できません。ローカルファイルとして保存してから選択してください。',
+      );
+      return;
+    }
     onApply({
       ...tile,
       dataUrl,
@@ -335,54 +352,65 @@ export const TileMediaEditorModal: React.FC<TileMediaEditorModalProps> = ({
           {/* Interactive Source Stage */}
           <div className="space-y-3">
             <div className="rounded-xl bg-black/50 ring-1 ring-white/10 p-2 flex items-center justify-center overflow-hidden min-h-[240px]">
-              {objectUrl && (
-                <div
-                  ref={stageRef}
-                  onPointerDown={startStageDraw}
-                  className="relative inline-block max-w-full select-none touch-none cursor-crosshair overflow-hidden rounded-lg"
-                >
-                  {isVideo ? (
-                    <video
-                      ref={videoRef}
-                      src={objectUrl}
-                      muted
-                      playsInline
-                      preload="auto"
-                      onLoadedMetadata={(e) => {
-                        const v = e.currentTarget;
-                        const vw = v.videoWidth || 640;
-                        const vh = v.videoHeight || 360;
-                        const dur = Math.max(
-                          1,
-                          Math.round((Number.isFinite(v.duration) ? v.duration : 1) * 1000),
-                        );
-                        setNatSize({ w: vw, h: vh });
-                        setDurationMs(dur);
-                        const clamped = Math.max(0, Math.min(dur, Math.round(tile.videoTimeMs ?? 0)));
-                        setTimeMs(clamped);
-                        setMsInput(String(clamped));
-                        v.currentTime = clamped / 1000;
-                        setMediaReady(true);
-                      }}
-                      onSeeked={() => {
-                        drawPreview();
-                      }}
-                      className="block max-w-full max-h-[54vh] w-auto h-auto pointer-events-none"
-                    />
-                  ) : (
-                    <img
-                      ref={imgRef}
-                      src={objectUrl}
-                      alt={tile.name}
-                      draggable={false}
-                      onLoad={(e) => {
-                        const img = e.currentTarget;
-                        setNatSize({ w: img.naturalWidth || 1, h: img.naturalHeight || 1 });
-                        setMediaReady(true);
-                      }}
-                      className="block max-w-full max-h-[54vh] w-auto h-auto pointer-events-none"
-                    />
-                  )}
+              {loadError ? (
+                <p className="text-xs text-red-200 px-4 text-center">{loadError}</p>
+              ) : (
+                objectUrl && (
+                  <div
+                    ref={stageRef}
+                    onPointerDown={startStageDraw}
+                    className="relative inline-block max-w-full select-none touch-none cursor-crosshair overflow-hidden rounded-lg"
+                  >
+                    {isVideo ? (
+                      <video
+                        ref={videoRef}
+                        src={objectUrl}
+                        crossOrigin={isRemoteUrl ? 'anonymous' : undefined}
+                        muted
+                        playsInline
+                        preload="auto"
+                        onLoadedMetadata={(e) => {
+                          const v = e.currentTarget;
+                          const vw = v.videoWidth || 640;
+                          const vh = v.videoHeight || 360;
+                          const dur = Math.max(
+                            1,
+                            Math.round((Number.isFinite(v.duration) ? v.duration : 1) * 1000),
+                          );
+                          setNatSize({ w: vw, h: vh });
+                          setDurationMs(dur);
+                          const clamped = Math.max(0, Math.min(dur, Math.round(tile.videoTimeMs ?? 0)));
+                          setTimeMs(clamped);
+                          setMsInput(String(clamped));
+                          v.currentTime = clamped / 1000;
+                          setMediaReady(true);
+                        }}
+                        onSeeked={() => {
+                          drawPreview();
+                        }}
+                        onError={() => {
+                          setLoadError('動画を読み込めませんでした（CORS制限またはURLエラーの可能性があります）。');
+                        }}
+                        className="block max-w-full max-h-[54vh] w-auto h-auto pointer-events-none"
+                      />
+                    ) : (
+                      <img
+                        ref={imgRef}
+                        src={objectUrl}
+                        crossOrigin={isRemoteUrl ? 'anonymous' : undefined}
+                        alt={tile.name}
+                        draggable={false}
+                        onLoad={(e) => {
+                          const img = e.currentTarget;
+                          setNatSize({ w: img.naturalWidth || 1, h: img.naturalHeight || 1 });
+                          setMediaReady(true);
+                        }}
+                        onError={() => {
+                          setLoadError('画像を読み込めませんでした（CORS制限またはURLエラーの可能性があります）。');
+                        }}
+                        className="block max-w-full max-h-[54vh] w-auto h-auto pointer-events-none"
+                      />
+                    )}
 
                   {/* Draggable & Resizable 3:4 Crop Box */}
                   {mediaReady && (
@@ -429,7 +457,8 @@ export const TileMediaEditorModal: React.FC<TileMediaEditorModalProps> = ({
                       ))}
                     </div>
                   )}
-                </div>
+                  </div>
+                )
               )}
             </div>
 

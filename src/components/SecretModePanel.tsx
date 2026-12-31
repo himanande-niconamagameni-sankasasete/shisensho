@@ -1,9 +1,16 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
+  CheckCircle2,
   Crop,
   Dices,
+  Download,
+  FileJson,
+  FolderOpen,
   Image as ImageIcon,
+  Link2,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   Trash2,
@@ -14,67 +21,131 @@ import {
 } from 'lucide-react';
 import {
   CustomTileItem,
+  MediaSource,
   computeCenteredCrop,
-  extractTilesFromFiles,
-  getFileKey,
-  renderImageCrop,
-  renderVideoFrameAtMs,
+  createFileSource,
+  createUrlSource,
+  extractTilesFromSources,
+  inferMediaTypeFromUrl,
+  renderImageCropFromSource,
+  renderVideoFrameAtMsFromSource,
+  validateMediaUrl,
 } from '../game/mediaExtractor';
+import {
+  TileRecipeV1,
+  buildInitialSourceBinding,
+  buildTileRecipe,
+  clearRecipeCookie,
+  downloadTileRecipeJson,
+  loadRecipeFromCookie,
+  loadSavedRecipes,
+  parseTileRecipe,
+  reconstructTilesFromRecipe,
+  saveRecipeToCookie,
+  saveRecipesToStorage,
+} from '../game/tileRecipe';
 import { TileMediaEditorModal } from './TileMediaEditorModal';
 
 interface SecretModePanelProps {
-  files: File[];
+  sources: MediaSource[];
   customTiles: CustomTileItem[];
   targetCount: number;
   onChangeTargetCount: (count: number) => void;
-  onChangeFiles: (files: File[]) => void;
+  onChangeSources: (sources: MediaSource[]) => void;
   onChangeCustomTiles: (tiles: CustomTileItem[]) => void;
   onOpenGallery?: () => void;
 }
 
 const COUNT_PRESETS = [8, 12, 16, 20, 24];
 
-function mergeFiles(existing: File[], incoming: File[]): File[] {
-  const seen = new Set(existing.map(getFileKey));
+function mergeSources(existing: MediaSource[], incoming: MediaSource[]): MediaSource[] {
+  const seen = new Set(existing.map((s) => s.key));
   const next = [...existing];
-  for (const file of incoming) {
-    if (!file.type.startsWith('image/') && !file.type.startsWith('video/')) continue;
-    const key = getFileKey(file);
-    if (!seen.has(key)) {
-      seen.add(key);
-      next.push(file);
+  for (const src of incoming) {
+    if (!seen.has(src.key)) {
+      seen.add(src.key);
+      next.push(src);
     }
   }
   return next;
 }
 
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
 export const SecretModePanel: React.FC<SecretModePanelProps> = ({
-  files,
+  sources,
   customTiles,
   targetCount,
   onChangeTargetCount,
-  onChangeFiles,
+  onChangeSources,
   onChangeCustomTiles,
   onOpenGallery,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const recipeInputRef = useRef<HTMLInputElement | null>(null);
+  const bulkRestoreInputRef = useRef<HTMLInputElement | null>(null);
+  const singleRestoreInputRef = useRef<HTMLInputElement | null>(null);
+  const singleRestoreSourceIdRef = useRef<string | null>(null);
+
   const [isDragging, setIsDragging] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
   const [busyTileId, setBusyTileId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [seedOffset, setSeedOffset] = useState(0);
   const [editingTileId, setEditingTileId] = useState<number | null>(null);
   const [msDrafts, setMsDrafts] = useState<Record<number, string>>({});
 
-  const fileMap = useMemo(() => {
-    const map = new Map<string, File>();
-    for (const f of files) map.set(getFileKey(f), f);
+  // URL media input
+  const [urlInput, setUrlInput] = useState('');
+  const [urlMediaType, setUrlMediaType] = useState<'auto' | 'image' | 'video'>('auto');
+
+  // Inline path memo editing for local files
+  const [editingPathKey, setEditingPathKey] = useState<string | null>(null);
+  const [pathDraft, setPathDraft] = useState('');
+
+  // Recipe save / load state (copyright-safe metadata only — cookies + localStorage + JSON)
+  const [recipeTitle, setRecipeTitle] = useState('');
+  const [savedRecipes, setSavedRecipes] = useState<TileRecipeV1[]>(loadSavedRecipes);
+  const [cookieRecipe, setCookieRecipe] = useState<TileRecipeV1 | null>(loadRecipeFromCookie);
+  const [pendingRecipe, setPendingRecipe] = useState<TileRecipeV1 | null>(null);
+  const [pendingBindings, setPendingBindings] = useState<Map<string, MediaSource>>(new Map());
+  const [restoreErrors, setRestoreErrors] = useState<Map<string, string>>(new Map());
+  const [isRestoring, setIsRestoring] = useState(false);
+
+  // Auto-save latest tile design recipe to cookie whenever customTiles changes (ZERO image data)
+  useEffect(() => {
+    if (customTiles.length === 0) return;
+    const timer = window.setTimeout(() => {
+      const recipe = buildTileRecipe(sources, customTiles, recipeTitle || '前回の牌デザイン');
+      const res = saveRecipeToCookie(recipe);
+      if (res.saved) {
+        setCookieRecipe(recipe);
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [customTiles, sources, recipeTitle]);
+
+  const sourceMap = useMemo(() => {
+    const map = new Map<string, MediaSource>();
+    for (const s of sources) map.set(s.key, s);
     return map;
-  }, [files]);
+  }, [sources]);
+
+  useEffect(() => {
+    if (!statusNotice) return;
+    const t = window.setTimeout(() => setStatusNotice(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [statusNotice]);
 
   const runExtraction = useCallback(
-    async (sourceFiles: File[], count: number, nextSeed: number) => {
-      if (sourceFiles.length === 0) {
+    async (nextSources: MediaSource[], count: number, nextSeed: number) => {
+      if (nextSources.length === 0) {
         onChangeCustomTiles([]);
         return;
       }
@@ -82,11 +153,13 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
       setError(null);
       setMsDrafts({});
       try {
-        const extracted = await extractTilesFromFiles(sourceFiles, count, nextSeed);
-        if (extracted.length < 2) {
+        const result = await extractTilesFromSources(nextSources, count, nextSeed);
+        if (result.errors.length > 0) {
+          setError(result.errors.join(' / '));
+        } else if (result.tiles.length < 2) {
           setError('有効な領域を2種類以上認識できませんでした。別の画像や動画をお試しください。');
         }
-        onChangeCustomTiles(extracted);
+        onChangeCustomTiles(result.tiles);
       } catch (err) {
         setError(err instanceof Error ? err.message : '画像・動画の読み込みに失敗しました');
       } finally {
@@ -105,27 +178,46 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
         setError('画像（JPG / PNG / WebP など）または動画（MP4 / WebM など）を選択してください。');
         return;
       }
-      const nextFiles = mergeFiles(files, valid);
-      onChangeFiles(nextFiles);
-      const nextSeed = 0;
-      setSeedOffset(nextSeed);
-      void runExtraction(nextFiles, targetCount, nextSeed);
+      const nextSources = mergeSources(
+        sources,
+        valid.map((f) => createFileSource(f)),
+      );
+      onChangeSources(nextSources);
+      setSeedOffset(0);
+      void runExtraction(nextSources, targetCount, 0);
     },
-    [files, onChangeFiles, runExtraction, targetCount],
+    [sources, onChangeSources, runExtraction, targetCount],
   );
 
+  const handleAddUrlSource = async () => {
+    const checked = validateMediaUrl(urlInput);
+    if (!checked.ok) {
+      setError(checked.error);
+      return;
+    }
+    const resolvedType =
+      urlMediaType === 'auto' ? inferMediaTypeFromUrl(checked.url) : urlMediaType;
+    const newSource = createUrlSource(checked.url, resolvedType);
+    const nextSources = mergeSources(sources, [newSource]);
+    onChangeSources(nextSources);
+    setUrlInput('');
+    setError(null);
+    setSeedOffset(0);
+    await runExtraction(nextSources, targetCount, 0);
+  };
+
   const handleReExtract = () => {
-    if (files.length === 0 || isExtracting) return;
+    if (sources.length === 0 || isExtracting) return;
     const nextSeed = seedOffset + 1;
     setSeedOffset(nextSeed);
-    void runExtraction(files, targetCount, nextSeed);
+    void runExtraction(sources, targetCount, nextSeed);
   };
 
   const handleSelectCount = (nextCount: number) => {
     const clamped = Math.max(2, Math.min(34, Math.floor(nextCount)));
     onChangeTargetCount(clamped);
-    if (files.length > 0 && !isExtracting) {
-      void runExtraction(files, clamped, seedOffset);
+    if (sources.length > 0 && !isExtracting) {
+      void runExtraction(sources, clamped, seedOffset);
     }
   };
 
@@ -138,39 +230,60 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
     onChangeCustomTiles(filtered);
   };
 
-  const handleRemoveFile = (index: number) => {
-    const nextFiles = files.filter((_, i) => i !== index);
-    onChangeFiles(nextFiles);
+  const handleRemoveSource = (index: number) => {
+    const nextSources = sources.filter((_, i) => i !== index);
+    onChangeSources(nextSources);
     setMsDrafts({});
     setEditingTileId(null);
-    if (nextFiles.length === 0) {
+    if (nextSources.length === 0) {
       onChangeCustomTiles([]);
       setError(null);
     } else {
-      void runExtraction(nextFiles, targetCount, seedOffset);
+      void runExtraction(nextSources, targetCount, seedOffset);
     }
   };
 
+  const handleSavePathEdit = (sourceKey: string) => {
+    const trimmed = pathDraft.trim();
+    const nextSources = sources.map((s) =>
+      s.key === sourceKey && s.kind === 'file' ? { ...s, path: trimmed || s.file.name } : s,
+    );
+    onChangeSources(nextSources);
+    onChangeCustomTiles(
+      customTiles.map((t) =>
+        t.sourceKey === sourceKey && t.sourceKind === 'file'
+          ? { ...t, sourcePath: trimmed || t.sourceFileName || t.sourcePath }
+          : t,
+      ),
+    );
+    setEditingPathKey(null);
+    setPathDraft('');
+  };
+
   const handleClearAll = () => {
-    onChangeFiles([]);
+    onChangeSources([]);
     onChangeCustomTiles([]);
     setSeedOffset(0);
     setError(null);
+    setStatusNotice(null);
     setMsDrafts({});
     setEditingTileId(null);
+    setPendingRecipe(null);
+    setPendingBindings(new Map());
+    setRestoreErrors(new Map());
     if (inputRef.current) inputRef.current.value = '';
   };
 
   const handleApplyVideoTimeMs = async (tile: CustomTileItem, rawMs: number) => {
-    const file = fileMap.get(tile.sourceKey);
-    if (!file || tile.sourceType !== 'video') return;
+    const src = sourceMap.get(tile.sourceKey);
+    if (!src || tile.sourceType !== 'video') return;
     const maxMs = tile.videoDurationMs ?? 0;
     const clampedMs = Math.max(0, maxMs > 0 ? Math.min(maxMs, Math.round(rawMs)) : Math.round(rawMs));
 
     setBusyTileId(tile.id);
     setError(null);
     try {
-      const rendered = await renderVideoFrameAtMs(file, clampedMs, tile.cropRect);
+      const rendered = await renderVideoFrameAtMsFromSource(src, clampedMs, tile.cropRect);
       const nextTiles = customTiles.map((item) =>
         item.id === tile.id
           ? {
@@ -203,25 +316,41 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
     void handleApplyVideoTimeMs(tile, randomMs);
   };
 
-  const handleAddTileFromFile = async (file: File) => {
+  const handleAddTileFromSource = async (src: MediaSource) => {
     if (customTiles.length >= 34 || isExtracting) return;
     setIsExtracting(true);
     setError(null);
     try {
-      const sourceKey = getFileKey(file);
-      const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 10) || (file.type.startsWith('video/') ? '動画' : '画像');
+      const baseName =
+        src.name.replace(/\.[^.]+$/, '').slice(0, 10) || (src.mediaType === 'video' ? '動画' : '画像');
       const nextIndex = customTiles.length + 1;
+      const commonMeta =
+        src.kind === 'url'
+          ? {
+              sourceKey: src.key,
+              sourceKind: 'url' as const,
+              sourcePath: src.url,
+              sourceUrl: src.url,
+            }
+          : {
+              sourceKey: src.key,
+              sourceKind: 'file' as const,
+              sourcePath: src.path,
+              sourceFileName: src.file.name,
+              sourceFileSize: src.size,
+              sourceFileLastModified: src.lastModified,
+            };
 
-      if (file.type.startsWith('video/')) {
-        const probe = await renderVideoFrameAtMs(file, 0);
+      if (src.mediaType === 'video') {
+        const probe = await renderVideoFrameAtMsFromSource(src, 0);
         const randMs = Math.round(Math.random() * Math.max(0, probe.durationMs - 20));
-        const rendered = await renderVideoFrameAtMs(file, randMs, probe.cropRect);
+        const rendered = await renderVideoFrameAtMsFromSource(src, randMs, probe.cropRect);
         const newTile: CustomTileItem = {
           id: customTiles.length,
           name: `${baseName}-${nextIndex}`,
           dataUrl: rendered.dataUrl,
           sourceType: 'video',
-          sourceKey,
+          ...commonMeta,
           cropRect: rendered.cropRect,
           sourceWidth: rendered.width,
           sourceHeight: rendered.height,
@@ -232,15 +361,15 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
         setEditingTileId(newTile.id);
       } else {
         const initialRect = computeCenteredCrop(1, 1);
-        const rendered = await renderImageCrop(file, initialRect);
+        const rendered = await renderImageCropFromSource(src, initialRect);
         const centered = computeCenteredCrop(rendered.width, rendered.height);
-        const finalCrop = await renderImageCrop(file, centered);
+        const finalCrop = await renderImageCropFromSource(src, centered);
         const newTile: CustomTileItem = {
           id: customTiles.length,
           name: `${baseName}-${nextIndex}`,
           dataUrl: finalCrop.dataUrl,
           sourceType: 'image',
-          sourceKey,
+          ...commonMeta,
           cropRect: finalCrop.cropRect,
           sourceWidth: finalCrop.width,
           sourceHeight: finalCrop.height,
@@ -255,11 +384,173 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
     }
   };
 
-  const editingTile = editingTileId !== null ? customTiles.find((t) => t.id === editingTileId) ?? null : null;
-  const editingFile = editingTile ? fileMap.get(editingTile.sourceKey) ?? null : null;
+  // --- Copyright-safe Recipe Save / Export / Import / Reconstruct ---
+  const handleExportRecipeJson = () => {
+    if (customTiles.length === 0) return;
+    const recipe = buildTileRecipe(sources, customTiles, recipeTitle);
+    const cookieRes = saveRecipeToCookie(recipe);
+    if (cookieRes.saved) setCookieRecipe(recipe);
+    downloadTileRecipeJson(recipe);
+    setStatusNotice(
+      `レシピJSONを保存${cookieRes.saved ? '＆クッキーに記録' : ''}しました（パス/URL・範囲・動画msのみ / 画像データなし・${recipe.tiles.length}種）`,
+    );
+  };
 
-  const imageCount = files.filter((f) => f.type.startsWith('image/')).length;
-  const videoCount = files.filter((f) => f.type.startsWith('video/')).length;
+  const handleSaveRecipeToBrowser = () => {
+    if (customTiles.length === 0) return;
+    const recipe = buildTileRecipe(sources, customTiles, recipeTitle);
+    const next = [recipe, ...savedRecipes].slice(0, 20);
+    setSavedRecipes(next);
+    saveRecipesToStorage(next);
+    const cookieRes = saveRecipeToCookie(recipe);
+    if (cookieRes.saved) setCookieRecipe(recipe);
+    setRecipeTitle('');
+    setStatusNotice(
+      cookieRes.saved
+        ? `レシピ「${recipe.title}」をクッキー（${cookieRes.bytes}B）とブラウザに記録しました（画像データなし）`
+        : `レシピ「${recipe.title}」をブラウザに記録しました（サイズ超過のためクッキーは省略・画像データなし）`,
+    );
+  };
+
+  const handleDeleteCookieRecipe = () => {
+    clearRecipeCookie();
+    setCookieRecipe(null);
+    setStatusNotice('クッキーに記録されていた牌レシピを削除しました');
+  };
+
+  const handleDeleteSavedRecipe = (idx: number) => {
+    const next = savedRecipes.filter((_, i) => i !== idx);
+    setSavedRecipes(next);
+    saveRecipesToStorage(next);
+  };
+
+  const executeReconstruction = useCallback(
+    async (recipe: TileRecipeV1, bindings: Map<string, MediaSource>) => {
+      setIsRestoring(true);
+      setError(null);
+      setRestoreErrors(new Map());
+      try {
+        const result = await reconstructTilesFromRecipe(recipe, bindings);
+        const errMap = new Map<string, string>();
+        for (const e of result.errors) {
+          errMap.set(e.sourceId, e.message);
+        }
+        setRestoreErrors(errMap);
+
+        if (result.usedSources.length > 0) {
+          onChangeSources(mergeSources(sources, result.usedSources));
+        }
+        if (result.tiles.length > 0) {
+          onChangeCustomTiles(result.tiles);
+          onChangeTargetCount(Math.max(2, Math.min(34, result.tiles.length)));
+        }
+
+        if (result.missingSourceIds.length === 0 && result.errors.length === 0) {
+          setPendingRecipe(null);
+          setPendingBindings(new Map());
+          setStatusNotice(`「${recipe.title}」から ${result.tiles.length}種の牌デザインを元通りに再現しました`);
+        } else if (result.tiles.length > 0) {
+          setStatusNotice(
+            `${result.tiles.length} / ${recipe.tiles.length}種を再現しました（未対応のソースを下で指定できます）`,
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'レシピからの復元に失敗しました');
+      } finally {
+        setIsRestoring(false);
+      }
+    },
+    [onChangeCustomTiles, onChangeSources, onChangeTargetCount, sources],
+  );
+
+  const activateRecipe = useCallback(
+    (recipe: TileRecipeV1) => {
+      const bindings = buildInitialSourceBinding(recipe, sources);
+      setPendingRecipe(recipe);
+      setPendingBindings(bindings);
+      setRestoreErrors(new Map());
+      setError(null);
+
+      // Immediately attempt reconstruction if all sources (e.g. URLs or already-loaded files) are ready
+      const allReady = recipe.sources.every((s) => bindings.has(s.id));
+      if (allReady) {
+        void executeReconstruction(recipe, bindings);
+      } else if (bindings.size > 0) {
+        // Still try loading ready URL sources immediately so user sees which ones succeeded vs need files
+        void executeReconstruction(recipe, bindings);
+      }
+    },
+    [executeReconstruction, sources],
+  );
+
+  const handleImportRecipeFile = async (file: File | null) => {
+    if (!file) return;
+    setError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseTileRecipe(text);
+      if (!parsed.ok) {
+        setError(parsed.error);
+        return;
+      }
+      activateRecipe(parsed.recipe);
+    } catch {
+      setError('レシピJSONファイルの読み込みに失敗しました。');
+    }
+  };
+
+  const handleBulkBindFiles = (fileList: FileList | null) => {
+    if (!pendingRecipe || !fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).filter(
+      (f) => f.type.startsWith('image/') || f.type.startsWith('video/'),
+    );
+    if (files.length === 0) return;
+
+    const nextBindings = new Map(pendingBindings);
+    for (const rs of pendingRecipe.sources) {
+      if (nextBindings.has(rs.id)) continue;
+      const targetName = (rs.fileName || rs.name).toLowerCase();
+      let matched = files.find(
+        (f) => f.name.toLowerCase() === targetName && (rs.fileSize === undefined || f.size === rs.fileSize),
+      );
+      if (!matched) {
+        matched = files.find((f) => f.name.toLowerCase() === targetName);
+      }
+      if (matched) {
+        nextBindings.set(rs.id, createFileSource(matched, rs.path));
+      }
+    }
+    setPendingBindings(nextBindings);
+    const allReady = pendingRecipe.sources.every((s) => nextBindings.has(s.id));
+    if (allReady) {
+      void executeReconstruction(pendingRecipe, nextBindings);
+    }
+  };
+
+  const handleSingleBindFile = (sourceId: string, file: File | null) => {
+    if (!pendingRecipe || !file) return;
+    const recipeSrc = pendingRecipe.sources.find((s) => s.id === sourceId);
+    const nextBindings = new Map(pendingBindings);
+    nextBindings.set(sourceId, createFileSource(file, recipeSrc?.path));
+    setPendingBindings(nextBindings);
+    setRestoreErrors((prev) => {
+      const next = new Map(prev);
+      next.delete(sourceId);
+      return next;
+    });
+    const allReady = pendingRecipe.sources.every((s) => nextBindings.has(s.id));
+    if (allReady) {
+      void executeReconstruction(pendingRecipe, nextBindings);
+    }
+  };
+
+  const editingTile =
+    editingTileId !== null ? customTiles.find((t) => t.id === editingTileId) ?? null : null;
+  const editingSource = editingTile ? sourceMap.get(editingTile.sourceKey) ?? null : null;
+
+  const imageCount = sources.filter((s) => s.mediaType === 'image').length;
+  const videoCount = sources.filter((s) => s.mediaType === 'video').length;
+  const urlCount = sources.filter((s) => s.kind === 'url').length;
 
   return (
     <div className="rounded-xl bg-black/28 ring-1 ring-amber-300/35 p-4 sm:p-5 space-y-4">
@@ -269,7 +560,7 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
             裏モード · 画像（手動範囲ドラッグ）&amp; 動画（ランダムms＋個別調整）
           </h3>
           <p className="mt-1 text-xs text-emerald-100/70">
-            画像はマウスドラッグで表示範囲を調整でき、動画はランダムな時間(ms)で作成後に各牌のmsを手動変更できます。
+            画像・動画はファイルまたはURLから読み込め、パス/URL・切り抜き範囲・動画msのみを保存して再現できます（画像データ自体は保存しません）。
           </p>
         </div>
         {customTiles.length > 0 && (
@@ -291,7 +582,7 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
         )}
       </div>
 
-      {/* Drop Zone */}
+      {/* Drop Zone (Local Files) */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -303,7 +594,7 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
           setIsDragging(false);
           handleFilesSelected(e.dataTransfer.files);
         }}
-        className={`relative rounded-xl border border-dashed px-4 py-5 text-center transition-colors ${
+        className={`relative rounded-xl border border-dashed px-4 py-4 text-center transition-colors ${
           isDragging
             ? 'border-amber-300 bg-amber-300/12'
             : 'border-white/25 bg-white/[0.03] hover:bg-white/[0.06]'
@@ -321,20 +612,20 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
           className="sr-only"
           aria-label="画像または動画ファイルを選択"
         />
-        <div className="flex flex-col items-center gap-2">
+        <div className="flex flex-col items-center gap-1.5">
           <div className="flex items-center gap-2 text-amber-200/90">
             <ImageIcon className="w-4 h-4" />
             <Upload className="w-4 h-4" />
             <Video className="w-4 h-4" />
           </div>
           <p className="text-xs sm:text-sm text-[#F4EFE4]">
-            画像・動画をここにドロップ、またはファイルを選択（複数可）
+            画像・動画をドロップ、またはファイルを選択（複数可）
           </p>
           <button
             type="button"
             disabled={isExtracting}
             onClick={() => inputRef.current?.click()}
-            className="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#d9a441] hover:bg-[#e5b34f] disabled:opacity-50 text-[#0e261d] text-xs font-bold transition-colors focus-visible:outline-2 focus-visible:outline-amber-200"
+            className="mt-1 inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#d9a441] hover:bg-[#e5b34f] disabled:opacity-50 text-[#0e261d] text-xs font-bold transition-colors focus-visible:outline-2 focus-visible:outline-amber-200"
           >
             {isExtracting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
             <span>{isExtracting ? '解析中…' : '画像・動画を選ぶ'}</span>
@@ -342,14 +633,56 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
         </div>
       </div>
 
-      {/* Selected Source Summary */}
-      {files.length > 0 && (
+      {/* Add Media by URL */}
+      <div className="flex flex-wrap items-center gap-2 rounded-lg bg-white/[0.03] ring-1 ring-white/10 p-2.5">
+        <div className="inline-flex items-center gap-1.5 text-xs text-amber-200/90 shrink-0">
+          <Link2 className="w-3.5 h-3.5" />
+          <span>URLで追加</span>
+        </div>
+        <input
+          type="url"
+          value={urlInput}
+          onChange={(e) => setUrlInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              void handleAddUrlSource();
+            }
+          }}
+          placeholder="https://example.com/photo.jpg または video.mp4"
+          aria-label="画像または動画のURL"
+          className="min-w-[200px] flex-1 px-2.5 py-1.5 rounded-md bg-black/40 ring-1 ring-white/15 text-xs text-[#F4EFE4] placeholder:text-emerald-100/35 focus:outline-none focus:ring-amber-300"
+        />
+        <select
+          value={urlMediaType}
+          onChange={(e) => setUrlMediaType(e.target.value as 'auto' | 'image' | 'video')}
+          aria-label="URLメディア種別"
+          className="px-2 py-1.5 rounded-md bg-black/40 ring-1 ring-white/15 text-xs text-[#F4EFE4] focus:outline-none focus:ring-amber-300"
+        >
+          <option value="auto">自動判別</option>
+          <option value="image">画像</option>
+          <option value="video">動画</option>
+        </select>
+        <button
+          type="button"
+          disabled={isExtracting || !urlInput.trim()}
+          onClick={() => void handleAddUrlSource()}
+          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-white/[0.1] hover:bg-white/[0.18] disabled:opacity-40 text-xs font-semibold text-[#F4EFE4] transition-colors whitespace-nowrap"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>読込</span>
+        </button>
+      </div>
+
+      {/* Selected Source Summary + Recorded Path/URL */}
+      {sources.length > 0 && (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-100/75 tabular-nums">
             <span>
-              読み込み済み: {imageCount > 0 ? `画像 ${imageCount}件` : ''}
+              ソース: {imageCount > 0 ? `画像 ${imageCount}件` : ''}
               {imageCount > 0 && videoCount > 0 ? ' · ' : ''}
               {videoCount > 0 ? `動画 ${videoCount}件` : ''}
+              {urlCount > 0 ? `（うちURL ${urlCount}件）` : ''}
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -373,37 +706,332 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
-            {files.map((f, idx) => (
-              <span
-                key={getFileKey(f)}
-                className="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-md bg-black/30 ring-1 ring-white/10 text-[11px] text-emerald-50/85 max-w-[260px]"
+          <div className="space-y-1.5">
+            {sources.map((s, idx) => (
+              <div
+                key={s.key}
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/30 ring-1 ring-white/10 text-[11px] text-emerald-50/85"
               >
-                <span className="text-amber-200/80 shrink-0">{f.type.startsWith('video/') ? '動' : '画'}</span>
-                <span className="truncate">{f.name}</span>
-                <button
-                  type="button"
-                  disabled={isExtracting || customTiles.length >= 34}
-                  onClick={() => void handleAddTileFromFile(f)}
-                  className="p-0.5 rounded hover:bg-amber-300/25 text-amber-200/85 disabled:opacity-40 shrink-0"
-                  title="このファイルから牌を1種追加して編集"
-                  aria-label={`${f.name}から牌を1種追加`}
-                >
-                  <Plus className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleRemoveFile(idx)}
-                  className="p-0.5 rounded hover:bg-white/15 text-emerald-100/60 hover:text-white shrink-0"
-                  aria-label={`${f.name}を削除`}
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
+                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                  <span className="px-1.5 py-0.5 rounded bg-amber-300/15 text-amber-200 font-semibold shrink-0">
+                    {s.kind === 'url' ? 'URL' : s.mediaType === 'video' ? '動' : '画'}
+                  </span>
+                  {editingPathKey === s.key ? (
+                    <div className="flex items-center gap-1 flex-1 min-w-0">
+                      <input
+                        type="text"
+                        value={pathDraft}
+                        onChange={(e) => setPathDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleSavePathEdit(s.key);
+                          if (e.key === 'Escape') setEditingPathKey(null);
+                        }}
+                        placeholder="例: C:\Photos\trip.jpg"
+                        aria-label="記録パスを編集"
+                        className="flex-1 min-w-0 px-2 py-0.5 rounded bg-black/50 ring-1 ring-amber-300/60 text-[11px] text-[#F4EFE4] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSavePathEdit(s.key)}
+                        className="px-2 py-0.5 rounded bg-amber-300 text-[#10261d] font-semibold shrink-0"
+                      >
+                        決定
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="truncate font-mono text-[11px] text-emerald-100/80" title={s.path}>
+                      {s.path}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {s.kind === 'file' && editingPathKey !== s.key && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingPathKey(s.key);
+                        setPathDraft(s.path);
+                      }}
+                      className="p-1 rounded hover:bg-white/15 text-emerald-100/65 hover:text-amber-200"
+                      title="レシピに記録するフォルダパスをメモ編集"
+                      aria-label={`${s.name}の記録パスを編集`}
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isExtracting || customTiles.length >= 34}
+                    onClick={() => void handleAddTileFromSource(s)}
+                    className="p-1 rounded hover:bg-amber-300/25 text-amber-200/85 disabled:opacity-40"
+                    title="このソースから牌を1種追加して編集"
+                    aria-label={`${s.name}から牌を1種追加`}
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveSource(idx)}
+                    className="p-1 rounded hover:bg-white/15 text-emerald-100/60 hover:text-white"
+                    aria-label={`${s.name}を削除`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
             ))}
           </div>
         </div>
       )}
+
+      {/* Copyright-Safe Recipe Save / Restore Section */}
+      <div className="rounded-lg bg-black/28 ring-1 ring-white/12 p-3 space-y-2.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+            <FileJson className="w-3.5 h-3.5" />
+            <span>牌デザインのレシピ保存・再現（画像データは保存しません）</span>
+          </div>
+          <span className="text-[11px] text-emerald-100/55">
+            パス/URL・切り抜き範囲・動画msのみ記録
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={recipeTitle}
+            onChange={(e) => setRecipeTitle(e.target.value)}
+            placeholder="レシピ名（任意）"
+            aria-label="保存するレシピ名"
+            className="min-w-[140px] flex-1 px-2.5 py-1.5 rounded-md bg-black/40 ring-1 ring-white/15 text-xs text-[#F4EFE4] placeholder:text-emerald-100/35 focus:outline-none focus:ring-amber-300"
+          />
+          <button
+            type="button"
+            disabled={customTiles.length === 0}
+            onClick={handleSaveRecipeToBrowser}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.16] disabled:opacity-40 text-xs font-medium text-[#F4EFE4] transition-colors whitespace-nowrap"
+          >
+            <BookmarkPlus className="w-3.5 h-3.5" />
+            <span>記録を保存</span>
+          </button>
+          <button
+            type="button"
+            disabled={customTiles.length === 0}
+            onClick={handleExportRecipeJson}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.16] disabled:opacity-40 text-xs font-medium text-[#F4EFE4] transition-colors whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>JSON保存</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => recipeInputRef.current?.click()}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-[#d9a441]/22 hover:bg-[#d9a441]/35 ring-1 ring-amber-300/45 text-xs font-semibold text-amber-200 transition-colors whitespace-nowrap"
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>JSON読込</span>
+          </button>
+          <input
+            ref={recipeInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={(e) => {
+              void handleImportRecipeFile(e.target.files?.[0] ?? null);
+              e.target.value = '';
+            }}
+            className="sr-only"
+            aria-label="レシピJSONファイルを選択"
+          />
+        </div>
+
+        {/* Saved Cookie Recipe Quick-Restore Banner */}
+        {cookieRecipe && (
+          <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-1.5 min-w-0 text-emerald-100/85">
+              <span className="px-1.5 py-0.5 rounded bg-amber-300/20 text-amber-200 font-semibold shrink-0">
+                クッキー記録
+              </span>
+              <span className="truncate" title={cookieRecipe.title}>
+                {cookieRecipe.title}（{cookieRecipe.sources.length}ソース / {cookieRecipe.tiles.length}種）
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={isRestoring}
+                onClick={() => activateRecipe(cookieRecipe)}
+                className="px-2.5 py-1 rounded bg-[#d9a441]/25 hover:bg-[#d9a441]/40 ring-1 ring-amber-300/45 text-amber-200 font-semibold transition-colors whitespace-nowrap"
+              >
+                クッキーから再現
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteCookieRecipe}
+                className="p-1 rounded hover:bg-red-500/30 text-emerald-100/55 hover:text-red-100 transition-colors"
+                aria-label="クッキー記録を削除"
+                title="クッキー記録を削除"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Saved Recipes List (localStorage — metadata only) */}
+        {savedRecipes.length > 0 && (
+          <div className="pt-2 border-t border-white/10 space-y-1.5">
+            <div className="text-[11px] text-emerald-100/65">
+              ブラウザに記録済みのレシピ（{savedRecipes.length}件）
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {savedRecipes.map((rec, idx) => (
+                <div
+                  key={`${rec.createdAt}-${idx}`}
+                  className="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-md bg-white/[0.05] ring-1 ring-white/10 text-[11px] text-emerald-50/90"
+                >
+                  <button
+                    type="button"
+                    disabled={isRestoring}
+                    onClick={() => activateRecipe(rec)}
+                    className="hover:text-amber-200 transition-colors truncate max-w-[200px]"
+                    title={`${rec.title}（${rec.sources.length}ソース / ${rec.tiles.length}種）を読み込んで再現`}
+                  >
+                    {rec.title}（{rec.tiles.length}種）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteSavedRecipe(idx)}
+                    className="p-0.5 rounded hover:bg-red-500/30 text-emerald-100/50 hover:text-red-100"
+                    aria-label={`${rec.title}を削除`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Pending Recipe Restoration Drawer */}
+        {pendingRecipe && (
+          <div className="mt-2 rounded-lg bg-[#0d2f23]/90 ring-1 ring-amber-300/40 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-amber-200">
+                再現中: {pendingRecipe.title}（{pendingRecipe.tiles.length}種）
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingRecipe(null);
+                  setPendingBindings(new Map());
+                  setRestoreErrors(new Map());
+                }}
+                className="p-1 rounded hover:bg-white/10 text-emerald-100/70"
+                aria-label="再現パネルを閉じる"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <p className="text-[11px] text-emerald-100/70 leading-relaxed">
+              URLソースは自動で取得します。ローカルファイルはセキュリティ仕様上、一度ファイルを選択すると記録済みの切り抜き範囲・動画時間(ms)で元通りに再現されます。
+            </p>
+
+            <div className="space-y-1.5">
+              {pendingRecipe.sources.map((rs) => {
+                const bound = pendingBindings.get(rs.id);
+                const srcErr = restoreErrors.get(rs.id);
+                const tileCountForSrc = pendingRecipe.tiles.filter((t) => t.sourceId === rs.id).length;
+                return (
+                  <div
+                    key={rs.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-black/35 ring-1 ring-white/10 px-2.5 py-2 text-[11px]"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.5 rounded bg-white/10 text-amber-200 font-semibold shrink-0">
+                          {rs.kind === 'url' ? 'URL' : rs.mediaType === 'video' ? '動画' : '画像'}
+                        </span>
+                        <span className="font-mono text-[#F4EFE4] truncate" title={rs.path}>
+                          {rs.path || rs.name}
+                        </span>
+                        <span className="text-emerald-100/55 shrink-0 tabular-nums">
+                          （{tileCountForSrc}種{rs.fileSize ? ` · ${formatBytes(rs.fileSize)}` : ''}）
+                        </span>
+                      </div>
+                      {srcErr && <div className="text-[10px] text-red-200">{srcErr}</div>}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {bound && !srcErr ? (
+                        <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>準備OK</span>
+                        </span>
+                      ) : (
+                        <span className="text-amber-200/85">未指定</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          singleRestoreSourceIdRef.current = rs.id;
+                          singleRestoreInputRef.current?.click();
+                        }}
+                        className="px-2 py-1 rounded bg-white/[0.1] hover:bg-white/[0.2] text-[#F4EFE4] font-medium transition-colors"
+                      >
+                        {rs.kind === 'url' ? 'ファイルで代替' : 'ファイル選択'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <input
+              ref={singleRestoreInputRef}
+              type="file"
+              accept="image/*,video/*"
+              onChange={(e) => {
+                const sid = singleRestoreSourceIdRef.current;
+                if (sid) handleSingleBindFile(sid, e.target.files?.[0] ?? null);
+                e.target.value = '';
+              }}
+              className="sr-only"
+            />
+            <input
+              ref={bulkRestoreInputRef}
+              type="file"
+              accept="image/*,video/*"
+              multiple
+              onChange={(e) => {
+                handleBulkBindFiles(e.target.files);
+                e.target.value = '';
+              }}
+              className="sr-only"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => bulkRestoreInputRef.current?.click()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.16] text-xs text-[#F4EFE4] transition-colors"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>ファイルをまとめて選択</span>
+              </button>
+              <button
+                type="button"
+                disabled={isRestoring || pendingBindings.size === 0}
+                onClick={() => void executeReconstruction(pendingRecipe, pendingBindings)}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-[#d9a441] hover:bg-[#e5b34f] disabled:opacity-45 text-[#0e261d] text-xs font-bold transition-colors"
+              >
+                {isRestoring ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                <span>{isRestoring ? '再現中…' : '元通りに再現する'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Target Tile Count */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-white/10">
@@ -453,6 +1081,12 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
         </div>
       </div>
 
+      {statusNotice && (
+        <p role="status" className="text-xs text-emerald-200 bg-emerald-950/60 ring-1 ring-emerald-400/35 rounded-lg px-3 py-2">
+          {statusNotice}
+        </p>
+      )}
+
       {error && (
         <p role="alert" className="text-xs text-red-200 bg-red-950/50 ring-1 ring-red-400/35 rounded-lg px-3 py-2">
           {error}
@@ -460,10 +1094,10 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
       )}
 
       {/* Tile Preview & Manual Per-Tile Controls */}
-      {isExtracting ? (
+      {isExtracting || isRestoring ? (
         <div className="py-6 flex items-center justify-center gap-2 text-xs text-amber-200/90">
           <Loader2 className="w-4 h-4 animate-spin" />
-          <span>画像・動画から牌を生成しています…</span>
+          <span>{isRestoring ? 'レシピから牌デザインを再現しています…' : '画像・動画から牌を生成しています…'}</span>
         </div>
       ) : customTiles.length > 0 ? (
         <div className="space-y-2.5">
@@ -485,7 +1119,6 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
                   key={tile.id}
                   className="group relative flex flex-col gap-1.5 rounded-lg bg-white/[0.04] ring-1 ring-white/10 p-2"
                 >
-                  {/* Delete button */}
                   <button
                     type="button"
                     onClick={() => handleDeleteTile(tile.id)}
@@ -495,11 +1128,10 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
                     <X className="w-3 h-3" />
                   </button>
 
-                  {/* Tile Thumbnail (click to open manual drag-crop / frame editor) */}
                   <button
                     type="button"
                     onClick={() => {
-                      if (fileMap.has(tile.sourceKey)) {
+                      if (sourceMap.has(tile.sourceKey)) {
                         setEditingTileId(tile.id);
                       }
                     }}
@@ -525,7 +1157,6 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
                     </span>
                   </button>
 
-                  {/* Per-Tile Controls */}
                   {isVideoTile ? (
                     <div className="space-y-1">
                       <div className="flex items-center gap-1">
@@ -596,15 +1227,15 @@ export const SecretModePanel: React.FC<SecretModePanelProps> = ({
         </div>
       ) : (
         <p className="text-xs text-emerald-100/55">
-          まだ牌が作成されていません。画像や動画を選ぶと自動で牌が生成され、画像の表示範囲ドラッグ選択や動画時間(ms)の手動変更ができます。
+          まだ牌が作成されていません。画像や動画をファイルまたはURLから読み込むか、保存済みのレシピJSONを読み込んで再現できます。
         </p>
       )}
 
       {/* Manual Drag-Crop / Video Frame Editor Modal */}
-      {editingTile && editingFile && (
+      {editingTile && editingSource && (
         <TileMediaEditorModal
           tile={editingTile}
-          file={editingFile}
+          source={editingSource}
           onApply={(updated) => {
             onChangeCustomTiles(
               customTiles.map((item) => (item.id === updated.id ? updated : item)),
